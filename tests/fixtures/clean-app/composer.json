@@ -1,0 +1,6 @@
+{
+  "name": "demo/clean-php",
+  "require": {
+    "laravel/framework": "^11.0"
+  }
+}

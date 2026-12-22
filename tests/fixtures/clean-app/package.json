@@ -1,0 +1,8 @@
+{
+  "name": "clean-demo",
+  "dependencies": {
+    "express": "^4.19.0",
+    "helmet": "^8.0.0",
+    "cors": "^2.8.5"
+  }
+}

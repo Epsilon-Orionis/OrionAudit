@@ -1,0 +1,6 @@
+{
+  "name": "demo/vuln-php",
+  "require": {
+    "laravel/framework": "^11.0"
+  }
+}
