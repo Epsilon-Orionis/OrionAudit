@@ -10,10 +10,12 @@ import argparse
 import os
 import re
 import sys
+import webbrowser
 from pathlib import Path
 
 from audit_core import __version__
 from audit_core.engine import scan_directory
+from audit_core.html_reporter import render_html_report
 from audit_core.prompt_gen import generate_ai_prompt
 from audit_core.reporter import render_json_report, render_text_report
 
@@ -32,7 +34,6 @@ def normalize_dropped_path(raw: str) -> str:
     if Path(expanded).exists():
         return expanded
 
-    # Try unescaping macOS/Linux Finder drag-and-drop backslash escapes (\ , \(, \), etc.)
     if "\\" in cleaned:
         unescaped = re.sub(r"\\([ \(\)\[\]&'!$,;])", r"\1", cleaned)
         unescaped_expanded = os.path.expanduser(unescaped)
@@ -48,19 +49,17 @@ def run_interactive_wizard() -> tuple[str, str, str]:
     Returns (target_path, lang, mode).
     """
     print("=" * 72)
-    print("  OrionAudit — Audit de sécurité local / Local Security Scanner")
+    print(f"  OrionAudit v{__version__} — Audit de sécurité local / Local Security Scanner")
     print("  100 % hors ligne • Lecture seule / 100% offline • Read-only")
     print("=" * 72)
     print()
 
-    # Step 1: Language
     try:
         raw_lang = input("1/3 — Langue / Language [fr/en] (défaut: fr) : ").strip().lower()
     except EOFError:
         raw_lang = "fr"
     lang = "en" if raw_lang in ("en", "english", "anglais") else "fr"
 
-    # Step 2: Project folder path (drag-and-drop supported)
     print()
     if lang == "fr":
         print("2/3 — Dossier du projet à analyser :")
@@ -89,7 +88,6 @@ def run_interactive_wizard() -> tuple[str, str, str]:
         else:
             print("      [!] Folder not found. Please check the path and try again.")
 
-    # Step 3: Output mode
     print()
     if lang == "fr":
         print("3/3 — Choisissez le mode de rapport :")
@@ -127,8 +125,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="scanner.py",
         description=(
-            "100% local, zero-dependency security scanner for Node.js/Next.js, PHP, Docker & Config "
-            "with interactive beginner mode, manual dev remediation, and ready-to-copy AI fix prompts."
+            "OrionAudit — 100% local, zero-dependency security scanner for Node.js/Next.js, Python, PHP, Supabase/Firebase, "
+            "Docker & Config with interactive mode, clickable HTML reports, and AI fix prompts."
         ),
     )
     parser.add_argument(
@@ -157,7 +155,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--include-tests",
         action="store_true",
-        help="Include unit test files (*.spec.*, *.test.*, __tests__/) that are skipped by default.",
+        help="Include unit test files (*.spec.*, *.test.*, test_*.py, *_test.py, __tests__/) skipped by default.",
     )
     parser.add_argument(
         "--exclude",
@@ -171,6 +169,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         dest="as_json",
         help="Output report as JSON.",
+    )
+    parser.add_argument(
+        "--html",
+        metavar="FILE",
+        dest="html_out",
+        help="Write a standalone 100%% offline HTML security report with 1-click AI prompt copy.",
     )
     parser.add_argument(
         "--prompt-out",
@@ -216,22 +220,43 @@ def main(argv: list[str] | None = None) -> int:
         prompt_text = generate_ai_prompt(result, lang=lang)
         Path(args.prompt_out).write_text(prompt_text + "\n", encoding="utf-8")
 
+    if args.html_out:
+        html_text = render_html_report(result, lang=lang)
+        Path(args.html_out).write_text(html_text, encoding="utf-8")
+
     if args.as_json:
         print(render_json_report(result, lang=lang, mode=mode))
     else:
         print(render_text_report(result, lang=lang, mode=mode))
 
-    # In interactive mode, also save the AI prompt inside the OrionAudit folder (never in the scanned project)
-    if interactive and mode in ("ai", "both") and not args.prompt_out:
-        prompt_file = Path(__file__).resolve().parent / "orion-audit-prompt.md"
-        prompt_text = generate_ai_prompt(result, lang=lang)
-        prompt_file.write_text(prompt_text + "\n", encoding="utf-8")
-        if lang == "fr":
-            print(f"[+] Prompt IA sauvegardé dans : {prompt_file}")
-            print("    (Votre dossier projet n'a pas été modifié.)")
-        else:
-            print(f"[+] AI fix prompt saved to: {prompt_file}")
-            print("    (Your project folder was not modified.)")
+    # In interactive mode, save the AI prompt and clickable HTML report inside the OrionAudit folder
+    # (never inside the scanned target project!)
+    if interactive:
+        orion_dir = Path(__file__).resolve().parent
+        if mode in ("ai", "both") and not args.prompt_out:
+            prompt_file = orion_dir / "orion-audit-prompt.md"
+            prompt_text = generate_ai_prompt(result, lang=lang)
+            prompt_file.write_text(prompt_text + "\n", encoding="utf-8")
+            if lang == "fr":
+                print(f"[+] Prompt IA sauvegardé dans : {prompt_file}")
+            else:
+                print(f"[+] AI fix prompt saved to: {prompt_file}")
+
+        if not args.html_out:
+            html_file = orion_dir / "orion-audit-report.html"
+            html_file.write_text(render_html_report(result, lang=lang), encoding="utf-8")
+            if lang == "fr":
+                print(f"[+] Rapport visuel HTML sauvegardé dans : {html_file}")
+                print("    (Votre dossier projet n'a pas été modifié.)")
+            else:
+                print(f"[+] Visual HTML report saved to: {html_file}")
+                print("    (Your project folder was not modified.)")
+
+            if os.environ.get("ORION_NO_BROWSER") != "1" and sys.stdin.isatty():
+                try:
+                    webbrowser.open(html_file.as_uri())
+                except Exception:
+                    pass
 
     return 1 if result.has_blocking_findings() else 0
 

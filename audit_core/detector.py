@@ -22,6 +22,7 @@ SKIP_DIRS = {
     ".turbo",
     ".venv",
     "venv",
+    "site-packages",
     "__pycache__",
     "dist",
     "build",
@@ -46,6 +47,8 @@ MAX_FILE_BYTES = 1_000_000  # 1 MB max per scanned text file
 TEXT_EXTENSIONS = {
     ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts",
     ".php", ".phtml", ".blade.php", ".twig",
+    ".py",
+    ".rules",
     ".json", ".yml", ".yaml", ".toml", ".ini", ".conf", ".cfg",
     ".env", ".htaccess", ".sh", ".bash", ".sql", ".xml", ".html", ".htm",
 }
@@ -64,11 +67,20 @@ SPECIAL_FILENAMES = {
     "compose.yaml",
     "package.json",
     "composer.json",
+    "requirements.txt",
+    "pyproject.toml",
+    "manage.py",
+    "firestore.rules",
+    "storage.rules",
+    "database.rules.json",
     "php.ini",
     "wp-config.php",
 }
 
-_TEST_FILE_RE = re.compile(r"\.(?:spec|test)\.[^.]+$", re.IGNORECASE)
+_TEST_FILE_RE = re.compile(
+    r"(?:\.(?:spec|test)\.[^.]+$|^test_.*\.py$|_test\.py$)",
+    re.IGNORECASE,
+)
 
 
 def is_dockerfile(path: Path) -> bool:
@@ -96,8 +108,22 @@ def is_env_example(path: Path) -> bool:
     )
 
 
+def is_github_workflow(path: Path) -> bool:
+    parts_lower = [part.lower() for part in path.parts]
+    return (
+        ".github" in parts_lower
+        and "workflows" in parts_lower
+        and path.suffix.lower() in (".yml", ".yaml")
+    )
+
+
+def is_firebase_rules_file(path: Path) -> bool:
+    name = path.name.lower()
+    return name in ("firestore.rules", "storage.rules", "database.rules.json") or name.endswith(".rules")
+
+
 def is_test_file(path: Path) -> bool:
-    """Return True if *path* is a unit/integration test file (*.spec.*, *.test.*, or inside __tests__)."""
+    """Return True if *path* is a unit/integration test file (*.spec.*, *.test.*, test_*.py, *_test.py, or __tests__)."""
     if any(part.lower() == "__tests__" for part in path.parts[:-1]):
         return True
     return bool(_TEST_FILE_RE.search(path.name))
@@ -183,6 +209,7 @@ def should_read_text(path: Path) -> bool:
         or is_dockerfile(path)
         or is_compose_file(path)
         or is_env_file(path)
+        or is_firebase_rules_file(path)
         or name_lower.endswith(".blade.php")
     )
     if not is_supported:
@@ -236,6 +263,10 @@ def detect_stacks(root: Path, files: list[Path]) -> list[str]:
                     add("Express")
                 if "react" in deps and "Next.js" not in detected:
                     add("React")
+                if any(k.startswith("@supabase/") for k in deps):
+                    add("Supabase")
+                if "firebase" in deps or "firebase-admin" in deps:
+                    add("Firebase")
             except json.JSONDecodeError:
                 pass
 
@@ -259,6 +290,21 @@ def detect_stacks(root: Path, files: list[Path]) -> list[str]:
             except json.JSONDecodeError:
                 pass
 
+    # Check Python dependency manifests
+    for py_manifest in ("requirements.txt", "pyproject.toml"):
+        mp = root / py_manifest
+        if mp.is_file():
+            add("Python")
+            text = read_text_safely(mp)
+            if text:
+                low = text.lower()
+                if "django" in low:
+                    add("Django")
+                if "fastapi" in low:
+                    add("FastAPI")
+                if "flask" in low:
+                    add("Flask")
+
     # File-based hints
     for f in files:
         name = f.name.lower()
@@ -271,6 +317,21 @@ def detect_stacks(root: Path, files: list[Path]) -> list[str]:
                 add("WordPress")
             elif name == "artisan":
                 add("Laravel")
+        elif ext == ".py":
+            add("Python")
+            if name == "manage.py":
+                add("Django")
+            else:
+                py_text = read_text_safely(f)
+                if py_text:
+                    if re.search(r"^\s*(?:from|import)\s+django\b", py_text, re.MULTILINE):
+                        add("Django")
+                    if re.search(r"^\s*(?:from|import)\s+fastapi\b", py_text, re.MULTILINE):
+                        add("FastAPI")
+                    if re.search(r"^\s*(?:from|import)\s+flask\b", py_text, re.MULTILINE):
+                        add("Flask")
+        elif is_firebase_rules_file(f):
+            add("Firebase")
         elif is_dockerfile(f) or is_compose_file(f):
             add("Docker")
         elif is_env_file(f):

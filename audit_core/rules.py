@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,6 +13,8 @@ from .detector import (
     is_dockerfile,
     is_env_example,
     is_env_file,
+    is_firebase_rules_file,
+    is_github_workflow,
     is_test_file,
 )
 from .models import Finding, LocalizedText, RuleMeta, Severity
@@ -50,6 +53,7 @@ def _is_code_or_env(p: Path) -> bool:
     return (
         _is_js(p)
         or _is_php(p)
+        or _is_py(p)
         or is_env_file(p)
         or p.suffix.lower() in CONFIG_EXTS
         or is_dockerfile(p)
@@ -57,8 +61,21 @@ def _is_code_or_env(p: Path) -> bool:
     )
 
 
+def _is_py(p: Path) -> bool:
+    return p.suffix.lower() == ".py"
+
+
+def _is_py_config(p: Path) -> bool:
+    name = p.name.lower()
+    return p.suffix.lower() == ".py" and ("settings" in name or "config" in name)
+
+
+def _is_sql(p: Path) -> bool:
+    return p.suffix.lower() == ".sql"
+
+
 def _is_source_code(p: Path) -> bool:
-    return _is_js(p) or _is_php(p)
+    return _is_js(p) or _is_php(p) or _is_py(p)
 
 
 def _is_config_or_env(p: Path) -> bool:
@@ -551,6 +568,10 @@ LINE_RULES: list[LineRule] = [
             re.IGNORECASE,
         ),
         file_matcher=_is_source_code,
+        exclude_pattern=re.compile(
+            r"['\"][^'\"]*(?:hint|ui|pref|theme|lang|locale|consent)[^'\"]*['\"][^\n]*httpOnly\s*:\s*false",
+            re.IGNORECASE,
+        ),
     ),
     LineRule(
         meta=RuleMeta(
@@ -1020,6 +1041,457 @@ LINE_RULES: list[LineRule] = [
         file_matcher=_is_php,
     ),
 
+    # === 17. V2 RULES: API, OAUTH/REDIRECT, SSTI, XXE ===
+    LineRule(
+        meta=RuleMeta(
+            rule_id="API-002",
+            category="api_security",
+            severity=Severity.MEDIUM,
+            title=LocalizedText(
+                "Introspection / Playground GraphQL activé en dur",
+                "GraphQL Introspection / Playground Hardcoded Enabled",
+            ),
+            description=LocalizedText(
+                "Laisser introspection: true ou playground: true en dur expose l'intégralité du schéma GraphQL (types, mutations internes, champs sensibles) à tout attaquant en production.",
+                "Hardcoding introspection: true or playground: true exposes your entire GraphQL schema (types, internal mutations, sensitive fields) to attackers in production.",
+            ),
+            remediation=LocalizedText(
+                "Désactivez l'introspection et le playground en production : introspection: process.env.NODE_ENV !== 'production'.",
+                "Disable introspection and playground in production: introspection: process.env.NODE_ENV !== 'production'.",
+            ),
+            stacks=("Node.js",),
+        ),
+        pattern=re.compile(r"\b(?:introspection|playground)\s*:\s*true\b"),
+        file_matcher=_is_js,
+        file_content_required=re.compile(
+            r"\b(?:graphql|ApolloServer|GraphQLModule|createYoga|graphql-yoga)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    LineRule(
+        meta=RuleMeta(
+            rule_id="AUTH-004",
+            category="auth_crypto",
+            severity=Severity.MEDIUM,
+            title=LocalizedText(
+                "Redirection ouverte / redirect_uri OAuth non validé (Node.js)",
+                "Open Redirect / Unvalidated OAuth redirect_uri (Node.js)",
+            ),
+            description=LocalizedText(
+                "Passer directement un paramètre utilisateur (redirect_uri, returnUrl, callbackUrl, searchParams.get) à res.redirect ou NextResponse.redirect permet le phishing ou le vol de jetons OAuth.",
+                "Passing user-controlled parameters (redirect_uri, returnUrl, callbackUrl, searchParams.get) directly to res.redirect or NextResponse.redirect enables phishing or OAuth token theft.",
+            ),
+            remediation=LocalizedText(
+                "Validez la destination via une fonction dédiée (ex: isSafeRedirect), n'autorisez que des chemins relatifs commençant par '/' (sans '//') ou une liste blanche stricte d'origines.",
+                "Validate the destination with a helper (e.g., isSafeRedirect), allowing only relative paths starting with '/' (not '//') or an explicit origin allowlist.",
+            ),
+            stacks=("Node.js",),
+        ),
+        pattern=re.compile(
+            r"\b(?:res\.redirect|NextResponse\.redirect)\s*\([^;\n]*(?:req\.(?:query|body|params)|searchParams\.get\s*\(|\b(?:redirect_uri|returnUrl|callbackUrl)\b)",
+            re.IGNORECASE,
+        ),
+        file_matcher=_is_js,
+        exclude_pattern=re.compile(
+            r"isSafeRedirect|allowedOrigins|startsWith\s*\(\s*['\"]/['\"]\s*\)|new\s+URL\s*\([^,]+,\s*[^)]*origin",
+            re.IGNORECASE,
+        ),
+    ),
+    LineRule(
+        meta=RuleMeta(
+            rule_id="SSTI-001",
+            category="rce",
+            severity=Severity.CRITICAL,
+            title=LocalizedText(
+                "Injection de template côté serveur (SSTI)",
+                "Server-Side Template Injection (SSTI)",
+            ),
+            description=LocalizedText(
+                "Compiler ou rendre une chaîne de template contenant des données utilisateur (EJS, Pug, Nunjucks, Handlebars, Twig) permet généralement d'exécuter du code arbitraire sur le serveur (RCE).",
+                "Compiling or rendering a template string containing user input (EJS, Pug, Nunjucks, Handlebars, Twig) typically leads directly to Remote Code Execution (RCE).",
+            ),
+            remediation=LocalizedText(
+                "Ne compilez jamais une entrée utilisateur comme template : utilisez des fichiers de templates statiques (renderFile) et passez les entrées utilisateur uniquement comme variables de contexte.",
+                "Never compile user input as a template: use static template files (renderFile) and pass user data strictly as context variables.",
+            ),
+        ),
+        pattern=re.compile(
+            r"(?:\b(?:ejs\.render|pug\.render|nunjucks\.renderString|Handlebars\.compile)\s*\([^;\n]*(?:req\.(?:body|query|params)|\$\{)|\b(?:createTemplate|Twig\\Loader\\ArrayLoader)\s*\([^;\n]*(?:\$_(?:GET|POST|REQUEST)|\$request->))"
+        ),
+        file_matcher=_is_source_code,
+    ),
+    LineRule(
+        meta=RuleMeta(
+            rule_id="XXE-001",
+            category="xxe",
+            severity=Severity.HIGH,
+            title=LocalizedText(
+                "Entités XML externes (XXE) activées",
+                "XML External Entity (XXE) Processing Enabled",
+            ),
+            description=LocalizedText(
+                "Activer la résolution d'entités externes XML (LIBXML_NOENT, noent: true, resolveEntities: true) permet à un attaquant de lire des fichiers locaux (/etc/passwd, .env) ou de provoquer un SSRF.",
+                "Enabling XML external entity resolution (LIBXML_NOENT, noent: true, resolveEntities: true) lets attackers read local files (/etc/passwd, .env) or trigger SSRF.",
+            ),
+            remediation=LocalizedText(
+                "Supprimez LIBXML_NOENT, noent: true et resolveEntities: true ; désactivez le chargement d'entités externes dans votre parseur XML.",
+                "Remove LIBXML_NOENT, noent: true, and resolveEntities: true; keep external entity loading disabled in your XML parser.",
+            ),
+        ),
+        pattern=re.compile(
+            r"(?:\bLIBXML_NOENT\b|\blibxml_disable_entity_loader\s*\(\s*false\s*\)|\bnoent\s*:\s*true\b|\bresolveEntities\s*:\s*true\b)"
+        ),
+        file_matcher=_is_source_code,
+    ),
+
+    # === 18. V2.0 RULES: FIREBASE & PYTHON (DJANGO / FASTAPI / FLASK) ===
+    LineRule(
+        meta=RuleMeta(
+            rule_id="FIRE-001",
+            category="auth_crypto",
+            severity=Severity.CRITICAL,
+            title=LocalizedText(
+                "Règles Firebase / Firestore ouvertes à tous (allow write: if true)",
+                "Wide-Open Firebase / Firestore Rules (allow write: if true)",
+            ),
+            description=LocalizedText(
+                "Autoriser la lecture/écriture sans condition (if true ou '.write': true) permet à n'importe qui sur Internet de lire, modifier ou effacer toute votre base Firebase ou votre stockage.",
+                "Allowing unconditional read/write (if true or '.write': true) lets anyone on the Internet read, alter, or wipe your entire Firebase database or storage bucket.",
+            ),
+            remediation=LocalizedText(
+                "Exigez une authentification et vérifiez la propriété des données : allow read, write: if request.auth != null && request.auth.uid == userId;.",
+                "Require authentication and enforce ownership checks: allow read, write: if request.auth != null && request.auth.uid == userId;.",
+            ),
+            stacks=("Firebase",),
+        ),
+        pattern=re.compile(
+            r"(?:\ballow\s+(?:read\s*,\s*)?write\s*:\s*if\s+true\b|\"\.write\"\s*:\s*true\b)",
+            re.IGNORECASE,
+        ),
+        file_matcher=is_firebase_rules_file,
+    ),
+    LineRule(
+        meta=RuleMeta(
+            rule_id="PY-001",
+            category="debug_exposure",
+            severity=Severity.HIGH,
+            title=LocalizedText(
+                "Mode DEBUG = True codé en dur (Python / Django)",
+                "Hardcoded DEBUG = True (Python / Django)",
+            ),
+            description=LocalizedText(
+                "Laisser DEBUG = True en dur dans settings.py expose les traces complètes, paramètres secrets et variables d'environnement en cas d'erreur.",
+                "Hardcoding DEBUG = True in settings.py leaks full stack traces, secret settings, and environment variables on errors.",
+            ),
+            remediation=LocalizedText(
+                "Chargez DEBUG depuis l'environnement avec False par défaut : DEBUG = os.getenv('DEBUG', 'false').lower() == 'true'.",
+                "Load DEBUG from the environment defaulting to False: DEBUG = os.getenv('DEBUG', 'false').lower() == 'true'.",
+            ),
+            stacks=("Python", "Django"),
+        ),
+        pattern=re.compile(r"^\s*DEBUG\s*=\s*True\b"),
+        file_matcher=_is_py_config,
+    ),
+    LineRule(
+        meta=RuleMeta(
+            rule_id="PY-002",
+            category="cors",
+            severity=Severity.HIGH,
+            title=LocalizedText(
+                "Django ALLOWED_HOSTS ouvert à tous les domaines (['*'])",
+                "Django ALLOWED_HOSTS Wildcard (['*'])",
+            ),
+            description=LocalizedText(
+                "Définir ALLOWED_HOSTS = ['*'] désactive la protection contre les attaques par en-tête Host (Host Header Injection, empoisonnement de liens de réinitialisation).",
+                "Setting ALLOWED_HOSTS = ['*'] disables Django's Host Header Injection protection, enabling cache poisoning and password-reset hijacking.",
+            ),
+            remediation=LocalizedText(
+                "Listez explicitement vos noms de domaine autorisés (ex: ALLOWED_HOSTS = ['app.example.com']) ou lisez-les depuis une variable d'environnement.",
+                "List your exact trusted hostnames explicitly (e.g., ALLOWED_HOSTS = ['app.example.com']) or load them from an environment variable.",
+            ),
+            stacks=("Python", "Django"),
+        ),
+        pattern=re.compile(r"^\s*ALLOWED_HOSTS\s*=\s*\[\s*['\"]\*['\"]\s*\]"),
+        file_matcher=_is_py,
+    ),
+    LineRule(
+        meta=RuleMeta(
+            rule_id="PY-003",
+            category="rce",
+            severity=Severity.CRITICAL,
+            title=LocalizedText(
+                "Désérialisation Python non sécurisée (pickle / yaml.load)",
+                "Insecure Python Deserialization (pickle / yaml.load)",
+            ),
+            description=LocalizedText(
+                "pickle.loads()/load() et yaml.load() sans SafeLoader exécutent du code Python arbitraire dès la lecture de données non fiables (RCE).",
+                "pickle.loads()/load() and yaml.load() without SafeLoader execute arbitrary Python code when parsing untrusted input (RCE).",
+            ),
+            remediation=LocalizedText(
+                "Utilisez json.loads() à la place de pickle, et yaml.safe_load() (ou Loader=yaml.SafeLoader) pour YAML.",
+                "Use json.loads() instead of pickle, and yaml.safe_load() (or Loader=yaml.SafeLoader) for YAML.",
+            ),
+            stacks=("Python",),
+        ),
+        pattern=re.compile(r"(?:\bpickle\.loads?\s*\(|\byaml\.load\s*\()"),
+        file_matcher=_is_py,
+        exclude_pattern=re.compile(r"SafeLoader|CSafeLoader|BaseLoader|safe_load"),
+    ),
+    LineRule(
+        meta=RuleMeta(
+            rule_id="PY-004",
+            category="rce",
+            severity=Severity.CRITICAL,
+            title=LocalizedText(
+                "Injection de commande système Python (subprocess shell=True / os.system)",
+                "Python OS Command Injection (subprocess shell=True / os.system)",
+            ),
+            description=LocalizedText(
+                "Exécuter subprocess avec shell=True ou os.system() avec des données dynamiques permet à un attaquant d'enchaîner des commandes système arbitraires.",
+                "Running subprocess with shell=True or os.system() with dynamic strings lets attackers inject arbitrary OS commands.",
+            ),
+            remediation=LocalizedText(
+                "Utilisez subprocess.run(['cmd', arg1, arg2], shell=False, check=True) avec un tableau d'arguments strictement validés.",
+                "Use subprocess.run(['cmd', arg1, arg2], shell=False, check=True) with a validated argument list.",
+            ),
+            stacks=("Python",),
+        ),
+        pattern=re.compile(
+            r"(?:\bsubprocess\.(?:run|Popen|call|check_output|check_call)\s*\([^;\n]*\bshell\s*=\s*True\b|\bos\.system\s*\([^;\n]*(?:f['\"]|\+|%|\.format\s*\())"
+        ),
+        file_matcher=_is_py,
+    ),
+    LineRule(
+        meta=RuleMeta(
+            rule_id="PY-005",
+            category="sqli",
+            severity=Severity.CRITICAL,
+            title=LocalizedText(
+                "Injection SQL potentielle (Python cursor.execute)",
+                "Potential SQL Injection (Python cursor.execute)",
+            ),
+            description=LocalizedText(
+                "Construire une requête SQL avec une f-string, %, + ou .format() dans .execute() permet à un attaquant de lire ou détruire la base de données.",
+                "Building SQL queries with f-strings, %, +, or .format() inside .execute() lets attackers read, alter, or wipe your database.",
+            ),
+            remediation=LocalizedText(
+                "Passez les paramètres séparément en requête paramétrée : cursor.execute('SELECT * FROM users WHERE id = %s', (user_id,)).",
+                "Pass parameters separately as a parameterized query: cursor.execute('SELECT * FROM users WHERE id = %s', (user_id,)).",
+            ),
+            stacks=("Python",),
+        ),
+        pattern=re.compile(
+            r"\.execute\s*\(\s*(?:f['\"][^'\"]*(?:SELECT|INSERT|UPDATE|DELETE|WHERE)[^'\"]*\{[^}]+\}|['\"][^'\"]*(?:SELECT|INSERT|UPDATE|DELETE|WHERE)[^'\"]*['\"]\s*(?:%|\+|\.format\s*\())",
+            re.IGNORECASE,
+        ),
+        file_matcher=_is_py,
+        exclude_pattern=re.compile(
+            r"\.join\s*\(|\bPRAGMA\b|\bplaceholders\b|\bcolumns\b|\bcols\b|\bIN\s*\(\s*\{[^}]+\}\s*\)",
+            re.IGNORECASE,
+        ),
+    ),
+    LineRule(
+        meta=RuleMeta(
+            rule_id="PY-006",
+            category="debug_exposure",
+            severity=Severity.HIGH,
+            title=LocalizedText(
+                "Serveur Flask/Python lancé avec debug=True en dur",
+                "Flask / Python Server Started with Hardcoded debug=True",
+            ),
+            description=LocalizedText(
+                "app.run(debug=True) active le débogueur interactif Werkzeug, qui peut permettre d'exécuter du code Python arbitraire à distance si exposé.",
+                "app.run(debug=True) enables the interactive Werkzeug debugger, which can allow remote code execution if exposed.",
+            ),
+            remediation=LocalizedText(
+                "Retirez debug=True en dur (utilisez un serveur WSGI/ASGI de production comme gunicorn/uvicorn et une variable d'environnement en dev).",
+                "Remove hardcoded debug=True (use a production WSGI/ASGI server like gunicorn/uvicorn and control dev debug via env vars).",
+            ),
+            stacks=("Python", "Flask"),
+        ),
+        pattern=re.compile(r"\bapp\.run\s*\([^;\n]*\bdebug\s*=\s*True\b"),
+        file_matcher=_is_py,
+    ),
+
+    # === 19. RSSI CRITICAL BASELINE (V2.0 COMPLETE) ===
+    LineRule(
+        meta=RuleMeta(
+            rule_id="NOSQL-001",
+            category="sqli",
+            severity=Severity.CRITICAL,
+            title=LocalizedText(
+                "Injection NoSQL potentielle (MongoDB $where / req.body brut)",
+                "Potential NoSQL Injection (MongoDB $where / raw req.body)",
+            ),
+            description=LocalizedText(
+                "Passer req.body ou req.query directement dans .find()/.findOne() ou utiliser $where avec des données utilisateur permet de contourner l'authentification (ex: {$ne: null}) ou d'exécuter du JS côté base.",
+                "Passing raw req.body/req.query into .find()/.findOne() or using $where with dynamic input allows authentication bypass (e.g., {$ne: null}) or server-side JS execution.",
+            ),
+            remediation=LocalizedText(
+                "Validez et typez explicitement chaque champ attendu (chaîne/nombre via Zod/Joi), rejetez les clés commençant par '$' et évitez l'opérateur $where.",
+                "Explicitly validate and type every expected field (string/number via Zod/Joi), reject keys starting with '$', and avoid the $where operator.",
+            ),
+            stacks=("Node.js",),
+        ),
+        pattern=re.compile(
+            r"(?:['\"]?\$where['\"]?\s*:\s*(?!['\"][^'\"]*['\"]\s*[,}])|\.(?:find|findOne|deleteOne|deleteMany|updateOne)\s*\(\s*req\.(?:body|query)\b)"
+        ),
+        file_matcher=_is_js,
+    ),
+    LineRule(
+        meta=RuleMeta(
+            rule_id="TLS-001",
+            category="auth_crypto",
+            severity=Severity.CRITICAL,
+            title=LocalizedText(
+                "Validation TLS Node.js désactivée (rejectUnauthorized: false / NODE_TLS_REJECT_UNAUTHORIZED=0)",
+                "Node.js TLS Certificate Validation Disabled (rejectUnauthorized: false / NODE_TLS_REJECT_UNAUTHORIZED=0)",
+            ),
+            description=LocalizedText(
+                "Désactiver la validation des certificats TLS expose l'ensemble des appels sortants HTTPS à une interception homme-du-milieu (MITM).",
+                "Disabling TLS certificate validation exposes all outbound HTTPS requests to Man-in-the-Middle (MITM) interception.",
+            ),
+            remediation=LocalizedText(
+                "Supprimez NODE_TLS_REJECT_UNAUTHORIZED=0 et rejectUnauthorized: false ; configurez la chaîne CA légitime via NODE_EXTRA_CA_CERTS si nécessaire.",
+                "Remove NODE_TLS_REJECT_UNAUTHORIZED=0 and rejectUnauthorized: false; configure trusted CAs via NODE_EXTRA_CA_CERTS if needed.",
+            ),
+            stacks=("Node.js",),
+        ),
+        pattern=re.compile(
+            r"(?:NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['\"]?0\b|\brejectUnauthorized\s*:\s*false\b)",
+            re.IGNORECASE,
+        ),
+        file_matcher=lambda p: _is_js(p) or is_env_file(p) or p.suffix.lower() in CONFIG_EXTS,
+    ),
+    LineRule(
+        meta=RuleMeta(
+            rule_id="CRYPTO-003",
+            category="auth_crypto",
+            severity=Severity.HIGH,
+            title=LocalizedText(
+                "Générateur aléatoire prévisible (PRNG) utilisé pour un secret / jeton / mot de passe",
+                "Predictable Non-Cryptographic RNG Used for Token / Secret / Password",
+            ),
+            description=LocalizedText(
+                "Math.random(), rand(), mt_rand() et le module random de Python sont prévisibles : un attaquant peut deviner des codes OTP, jetons de session ou mots de passe générés.",
+                "Math.random(), rand(), mt_rand(), and Python's random module are predictable, letting attackers guess OTPs, session tokens, or generated passwords.",
+            ),
+            remediation=LocalizedText(
+                "Utilisez un CSPRNG : crypto.randomBytes(32) en Node.js, random_bytes(32) en PHP, ou secrets.token_urlsafe(32) en Python.",
+                "Use a CSPRNG: crypto.randomBytes(32) in Node.js, random_bytes(32) in PHP, or secrets.token_urlsafe(32) in Python.",
+            ),
+        ),
+        pattern=re.compile(
+            r"\b(?:token|secret|session|otp|nonce|reset|apiKey|api_key|password)\w*\s*[:=][^;\n]*(?:Math\.random\s*\(|\b(?:mt_)?rand\s*\(|\brandom\.(?:choice|randint|random)\s*\()",
+            re.IGNORECASE,
+        ),
+        file_matcher=_is_source_code,
+    ),
+    LineRule(
+        meta=RuleMeta(
+            rule_id="SEC-011",
+            category="secrets",
+            severity=Severity.CRITICAL,
+            title=LocalizedText(
+                "URL de base de données / cache avec mot de passe réel codé en dur",
+                "Hardcoded Database / Cache Connection URL with Real Password",
+            ),
+            description=LocalizedText(
+                "Une chaîne de connexion contenant un mot de passe non-placeholder dans le code ou la configuration compromet directement la base de données ou Redis en cas de fuite.",
+                "A connection string containing a non-placeholder password in code or config directly compromises your database or Redis instance if leaked.",
+            ),
+            remediation=LocalizedText(
+                "Déplacez l'URL dans une variable d'environnement hors du dépôt, révoquez le mot de passe exposé et utilisez un gestionnaire de secrets.",
+                "Move the URL to an environment variable outside the repository, rotate the exposed password, and use a secret manager.",
+            ),
+            is_secret=True,
+        ),
+        pattern=re.compile(
+            r"(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?)://[^/\s:'\"]+:[^/\s@'\"\$\{\}]{4,}@",
+            re.IGNORECASE,
+        ),
+        file_matcher=_is_code_or_env,
+        exclude_pattern=re.compile(
+            r":(?:password|changeme|example|your_password|xxx+|placeholder|test|root|admin)@",
+            re.IGNORECASE,
+        ),
+        skip_comments=False,
+    ),
+    LineRule(
+        meta=RuleMeta(
+            rule_id="PROTO-001",
+            category="rce",
+            severity=Severity.HIGH,
+            title=LocalizedText(
+                "Risque de Prototype Pollution (__proto__ / constructor.prototype / fusion non filtrée)",
+                "Prototype Pollution Risk (__proto__ / constructor.prototype / unguarded merge)",
+            ),
+            description=LocalizedText(
+                "Permettre la modification de __proto__ ou constructor.prototype (ou fusionner récursivement req.body sans filtrage) permet d'altérer tous les objets JS, contourner l'auth ou provoquer un RCE.",
+                "Allowing __proto__ or constructor.prototype assignment (or recursively merging req.body without key filtering) can corrupt all JS objects, bypass auth, or lead to RCE.",
+            ),
+            remediation=LocalizedText(
+                "Bloquez explicitement les clés '__proto__', 'constructor' et 'prototype' lors des fusions d'objets, ou utilisez Object.create(null) / Map.",
+                "Explicitly reject '__proto__', 'constructor', and 'prototype' keys during object merges, or use Object.create(null) / Map.",
+            ),
+            stacks=("Node.js",),
+        ),
+        pattern=re.compile(
+            r"(?:\[\s*['\"]__proto__['\"]\s*\]|\b__proto__\s*=|\bconstructor\.prototype\s*\[|\btarget\[key\]\s*=\s*(?:source|req\.body)\[key\])"
+        ),
+        file_matcher=_is_js,
+        exclude_pattern=re.compile(r"__proto__['\"]\s*!==|!==\s*['\"]__proto__|Object\.hasOwn"),
+    ),
+    LineRule(
+        meta=RuleMeta(
+            rule_id="LOG-001",
+            category="debug_exposure",
+            severity=Severity.HIGH,
+            title=LocalizedText(
+                "Journalisation de données sensibles (mot de passe / token / carte / en-tête Authorization)",
+                "Sensitive Data Logged Directly (Password / Token / Card / Authorization Header)",
+            ),
+            description=LocalizedText(
+                "Écrire des mots de passe, jetons, cookies, numéros de carte ou en-têtes Authorization dans les logs expose les identifiants utilisateurs à toute personne ou système lisant les journaux.",
+                "Logging passwords, tokens, cookies, card numbers, or Authorization headers exposes sensitive credentials in log files and observability pipelines.",
+            ),
+            remediation=LocalizedText(
+                "Ne journalisez jamais de secrets ou données de paiement ; masquez les champs sensibles avant tout appel de log.",
+                "Never log secrets, tokens, or payment details; redact sensitive fields before emitting any log entry.",
+            ),
+        ),
+        pattern=re.compile(
+            r"(?:\b(?:console\.(?:log|info|debug)|logger\.(?:info|debug)|print|error_log)\s*\([^;\n]*(?:req\.headers\.(?:authorization|cookie)|(?:[,+{\s\(]|\$)(?:[A-Za-z_][\w.]*\.)?(?:password|passwd|creditCard|cardNumber|cvv|secretKey|privateKey|accessToken)\b))",
+            re.IGNORECASE,
+        ),
+        file_matcher=_is_source_code,
+        exclude_pattern=re.compile(
+            r"(?:console\.(?:log|info|debug)|logger\.(?:info|debug)|print|error_log)\s*\(\s*['\"][^'\"]*['\"]\s*\)"
+        ),
+    ),
+    LineRule(
+        meta=RuleMeta(
+            rule_id="DOCK-007",
+            category="docker",
+            severity=Severity.CRITICAL,
+            title=LocalizedText(
+                "Montage du socket Docker (/var/run/docker.sock) — évasion root hôte",
+                "Docker Socket (/var/run/docker.sock) Mounted — Host Root Escape Risk",
+            ),
+            description=LocalizedText(
+                "Exposer /var/run/docker.sock dans un conteneur permet de lancer un conteneur privilégié et de prendre le contrôle root complet de l'hôte.",
+                "Exposing /var/run/docker.sock inside a container allows spawning a privileged container and taking full root control of the host.",
+            ),
+            remediation=LocalizedText(
+                "Supprimez tout montage de /var/run/docker.sock dans vos fichiers Docker / docker-compose.",
+                "Remove any /var/run/docker.sock mount from your Dockerfiles and docker-compose files.",
+            ),
+            stacks=("Docker",),
+        ),
+        pattern=re.compile(r"/var/run/docker\.sock"),
+        file_matcher=lambda p: is_compose_file(p) or is_dockerfile(p),
+    ),
+
     # === 16. EXTRA CRITICAL CHECKS ===
     LineRule(
         meta=RuleMeta(
@@ -1184,6 +1656,166 @@ STRUCTURAL_RULES: dict[str, RuleMeta] = {
             "Ajoutez une vérification stricte d'authentification et de rôle administrateur côté serveur (Next.js: getServerSession/auth() + vérification de rôle ; NestJS: @UseGuards(JwtAuthGuard, RolesGuard) ; Express: middleware d'auth dédié ; PHP: vérification $_SESSION/current_user_can/Gate).",
             "Enforce explicit server-side authentication and admin role authorization (Next.js: getServerSession/auth() + role check; NestJS: @UseGuards(JwtAuthGuard, RolesGuard); Express: auth/admin middleware; PHP: $_SESSION/current_user_can/Gate check).",
         ),
+    ),
+    "API-001": RuleMeta(
+        rule_id="API-001",
+        category="api_security",
+        severity=Severity.MEDIUM,
+        title=LocalizedText(
+            "Documentation Swagger / OpenAPI exposée sans garde d'environnement",
+            "Swagger / OpenAPI Docs Exposed Without Production Environment Guard",
+        ),
+        description=LocalizedText(
+            "Exposer Swagger UI en production sans condition d'environnement révèle toutes vos routes d'API, paramètres et modèles internes aux attaquants.",
+            "Exposing Swagger UI in production without an environment guard reveals all internal API endpoints, schemas, and parameters to attackers.",
+        ),
+        remediation=LocalizedText(
+            "Conditionnez l'activation de Swagger à l'environnement de développement (ex: if (process.env.NODE_ENV !== 'production') { SwaggerModule.setup(...); }).",
+            "Guard Swagger setup behind a non-production environment check (e.g., if (process.env.NODE_ENV !== 'production') { SwaggerModule.setup(...); }).",
+        ),
+        stacks=("Node.js",),
+    ),
+    "WS-001": RuleMeta(
+        rule_id="WS-001",
+        category="cors",
+        severity=Severity.HIGH,
+        title=LocalizedText(
+            "Serveur WebSocket exposé avec origine permissive (* / true)",
+            "WebSocket Server Exposed with Wildcard Origin (* / true)",
+        ),
+        description=LocalizedText(
+            "Autoriser origin: '*' ou origin: true sur un serveur WebSocket / Socket.IO permet à n'importe quel site tiers d'ouvrir une connexion cross-site (CSWSH) au nom d'un utilisateur.",
+            "Allowing origin: '*' or origin: true on a WebSocket / Socket.IO server enables Cross-Site WebSocket Hijacking (CSWSH) from malicious third-party sites.",
+        ),
+        remediation=LocalizedText(
+            "Restreignez cors.origin à une liste explicite de domaines autorisés (ex: origin: ['https://app.example.com']) et vérifiez l'authentification lors du handshake.",
+            "Restrict cors.origin to an explicit allowlist of trusted origins (e.g., origin: ['https://app.example.com']) and authenticate connections during the handshake.",
+        ),
+        stacks=("Node.js",),
+    ),
+    "AUTH-005": RuleMeta(
+        rule_id="AUTH-005",
+        category="auth_crypto",
+        severity=Severity.MEDIUM,
+        title=LocalizedText(
+            "Route d'authentification (/login / /reset-password) sans limitation de débit",
+            "Auth Route (/login / /reset-password) Without Rate Limiting",
+        ),
+        description=LocalizedText(
+            "Sans limitation de requêtes (rate limiting) sur les routes de connexion ou de réinitialisation de mot de passe, un attaquant peut lancer du brute-force ou du credential stuffing.",
+            "Without rate limiting on login or password-reset endpoints, attackers can perform brute-force, credential stuffing, or email-flooding attacks.",
+        ),
+        remediation=LocalizedText(
+            "Ajoutez un limiteur de débit dédié côté serveur (express-rate-limit, @nestjs/throttler, Upstash Ratelimit ou Redis) sur toutes les routes d'authentification.",
+            "Add dedicated server-side rate limiting (express-rate-limit, @nestjs/throttler, Upstash Ratelimit, or Redis) on all authentication endpoints.",
+        ),
+        stacks=("Node.js",),
+    ),
+    "SUPA-001": RuleMeta(
+        rule_id="SUPA-001",
+        category="auth_crypto",
+        severity=Severity.HIGH,
+        title=LocalizedText(
+            "Supabase / PostgreSQL RLS désactivé ou politique permissive (true)",
+            "Supabase / PostgreSQL RLS Disabled or Permissive Policy (true)",
+        ),
+        description=LocalizedText(
+            "Désactiver Row Level Security (DISABLE ROW LEVEL SECURITY) ou créer une politique d'écriture USING (true) / WITH CHECK (true) sans auth.uid()/auth.role() laisse tout visiteur modifier vos tables Supabase.",
+            "Disabling Row Level Security or creating an INSERT/UPDATE/DELETE/ALL policy with USING (true) / WITH CHECK (true) without auth.uid()/auth.role() lets any visitor modify your Supabase tables.",
+        ),
+        remediation=LocalizedText(
+            "Activez ALTER TABLE ... ENABLE ROW LEVEL SECURITY; et restreignez les politiques avec auth.uid() = user_id ou auth.role() = 'authenticated'.",
+            "Enable ALTER TABLE ... ENABLE ROW LEVEL SECURITY; and restrict policies with auth.uid() = user_id or auth.role() = 'authenticated'.",
+        ),
+        stacks=("Supabase",),
+    ),
+    "NEXT-001": RuleMeta(
+        rule_id="NEXT-001",
+        category="auth_crypto",
+        severity=Severity.HIGH,
+        title=LocalizedText(
+            "Next.js Server Action ('use server') écrivant en base sans vérification d'auth",
+            "Next.js Server Action ('use server') Performing DB Write Without Auth Check",
+        ),
+        description=LocalizedText(
+            "Les Server Actions Next.js sont des endpoints HTTP POST publics : sans contrôle de session/rôle côté serveur avant une écriture en base, n'importe qui peut les appeler directement.",
+            "Next.js Server Actions are public HTTP POST endpoints: without a server-side session/role check before writing to the database, anyone can invoke them directly.",
+        ),
+        remediation=LocalizedText(
+            "Vérifiez l'authentification et les permissions dès le début de chaque Server Action (ex: const session = await auth(); if (!session) throw new Error('Unauthorized');).",
+            "Check authentication and authorization at the start of every Server Action (e.g., const session = await auth(); if (!session) throw new Error('Unauthorized');).",
+        ),
+        stacks=("Node.js", "Next.js"),
+    ),
+    "NEXT-002": RuleMeta(
+        rule_id="NEXT-002",
+        category="secrets",
+        severity=Severity.CRITICAL,
+        title=LocalizedText(
+            "SDK serveur IA / Paiement instancié dans un composant client ('use client')",
+            "Server-Only AI / Payment SDK Used in Client Component ('use client')",
+        ),
+        description=LocalizedText(
+            "Instancier OpenAI, Anthropic ou Stripe (ou activer dangerouslyAllowBrowser: true) dans un fichier 'use client' expose votre clé API directement dans le navigateur des visiteurs.",
+            "Instantiating OpenAI, Anthropic, or Stripe (or setting dangerouslyAllowBrowser: true) in a 'use client' file exposes your API key directly in users' browsers.",
+        ),
+        remediation=LocalizedText(
+            "Déplacez tous les appels OpenAI, Anthropic et Stripe côté serveur (Route Handler / Server Action / backend) et supprimez dangerouslyAllowBrowser: true.",
+            "Move all OpenAI, Anthropic, and Stripe SDK calls strictly server-side (Route Handler / Server Action / backend) and remove dangerouslyAllowBrowser: true.",
+        ),
+        stacks=("Node.js", "Next.js"),
+    ),
+    "PAY-001": RuleMeta(
+        rule_id="PAY-001",
+        category="webhooks",
+        severity=Severity.CRITICAL,
+        title=LocalizedText(
+            "Webhook de paiement Stripe sans vérification de signature (constructEvent)",
+            "Stripe Payment Webhook Without Signature Verification (constructEvent)",
+        ),
+        description=LocalizedText(
+            "Traiter des événements de paiement ou d'abonnement Stripe (checkout.session.completed, invoice.paid, payment_intent.succeeded) sans constructEvent permet à un attaquant de forger de faux paiements gratuits.",
+            "Handling Stripe payment/subscription events (checkout.session.completed, invoice.paid, payment_intent.succeeded) without constructEvent lets attackers spoof paid orders for free.",
+        ),
+        remediation=LocalizedText(
+            "Vérifiez impérativement la signature Stripe sur le corps brut de la requête via stripe.webhooks.constructEvent(rawBody, sig, webhookSecret) (ou \\Stripe\\Webhook::constructEvent en PHP).",
+            "Always verify the Stripe signature over the raw request body using stripe.webhooks.constructEvent(rawBody, sig, webhookSecret) (or \\Stripe\\Webhook::constructEvent in PHP).",
+        ),
+    ),
+    "CI-001": RuleMeta(
+        rule_id="CI-001",
+        category="rce",
+        severity=Severity.CRITICAL,
+        title=LocalizedText(
+            "Faille critique GitHub Actions (pull_request_target / injection shell dans run:)",
+            "Critical GitHub Actions Vulnerability (pull_request_target / Shell Injection in run:)",
+        ),
+        description=LocalizedText(
+            "Combiner pull_request_target avec un checkout du code de la PR, ou interpoler github.event.*.title/body dans un bloc run:, permet à un contributeur externe d'exécuter du code arbitraire et de voler vos secrets CI.",
+            "Combining pull_request_target with checking out PR head code, or interpolating github.event.*.title/body in a run: block, allows external attackers to run arbitrary code and exfiltrate CI secrets.",
+        ),
+        remediation=LocalizedText(
+            "Utilisez pull_request au lieu de pull_request_target (ou ne faites jamais checkout du head PR), et passez les données d'événement via des variables env: plutôt que directement dans run:.",
+            "Use pull_request instead of pull_request_target (or never checkout PR head), and pass untrusted event fields via env: variables instead of interpolating them in run:.",
+        ),
+    ),
+    "SUPPLY-001": RuleMeta(
+        rule_id="SUPPLY-001",
+        category="rce",
+        severity=Severity.HIGH,
+        title=LocalizedText(
+            "Script lifecycle npm suspect dans package.json (preinstall / postinstall)",
+            "Suspicious npm Lifecycle Script in package.json (preinstall / postinstall)",
+        ),
+        description=LocalizedText(
+            "Un script preinstall/install/postinstall exécutant curl, wget, powershell, bash -c ou eval est un vecteur classique d'attaque supply-chain lors de npm install.",
+            "A preinstall/install/postinstall script invoking curl, wget, powershell, bash -c, or eval is a classic supply-chain attack vector executed automatically on npm install.",
+        ),
+        remediation=LocalizedText(
+            "Auditez et supprimez les commandes shell réseau dans preinstall/postinstall, et utilisez npm ci --ignore-scripts en CI lorsque possible.",
+            "Audit and remove remote shell commands from preinstall/postinstall scripts, and prefer npm ci --ignore-scripts in CI where possible.",
+        ),
+        stacks=("Node.js",),
     ),
     "HDR-001": RuleMeta(
         rule_id="HDR-001",
@@ -1450,6 +2082,219 @@ def run_file_structural_rules(path: Path, rel_path: str, content: str, lang: str
                 )
                 if has_admin_logic and not has_php_auth:
                     findings.append(_make_finding(STRUCTURAL_RULES["AUTH-003"], rel_path, 1, None, lang))
+
+    # V2 Structural Checks: API-001 (Swagger), WS-001 (WebSockets), AUTH-005 (Auth Rate Limit)
+    if _is_js(path) and not is_test_file(path):
+        stripped_v2 = re.sub(
+            r"/\*[\s\S]*?\*/",
+            lambda m: "\n" * m.group(0).count("\n"),
+            content,
+        )
+        stripped_v2 = re.sub(r"(?<!:)//[^\n]*", "", stripped_v2)
+
+        # API-001: Swagger / OpenAPI without production guard
+        m_swagger = re.search(
+            r"(?:SwaggerModule\.setup\s*\(|swaggerUi\.serve\b|swagger-ui-express|swaggerUi\.setup\s*\()",
+            stripped_v2,
+        )
+        if m_swagger:
+            has_env_guard = bool(
+                re.search(
+                    r"\b(?:NODE_ENV|ENABLE_SWAGGER|SWAGGER_ENABLED|isDev|isDevelopment|APP_ENV)\b",
+                    stripped_v2,
+                )
+            )
+            if not has_env_guard:
+                line_no = stripped_v2[: m_swagger.start()].count("\n") + 1
+                raw_ln = lines[line_no - 1] if 0 <= line_no - 1 < len(lines) else None
+                findings.append(_make_finding(STRUCTURAL_RULES["API-001"], rel_path, line_no, raw_ln, lang))
+
+        # WS-001: WebSocket / Socket.IO with wildcard origin
+        has_ws = bool(
+            re.search(
+                r"@WebSocketGateway|socket\.io|\bnew\s+Server\s*\(|\bWebSocketServer\b",
+                stripped_v2,
+            )
+        )
+        if has_ws:
+            m_ws_origin = re.search(r"\borigin\s*:\s*(?:true|['\"]\*['\"])", stripped_v2)
+            if m_ws_origin:
+                line_no = stripped_v2[: m_ws_origin.start()].count("\n") + 1
+                raw_ln = lines[line_no - 1] if 0 <= line_no - 1 < len(lines) else None
+                findings.append(_make_finding(STRUCTURAL_RULES["WS-001"], rel_path, line_no, raw_ln, lang))
+
+        # AUTH-005: Login / reset-password route without rate limiting
+        if path.suffix.lower() not in {".jsx", ".tsx"}:
+            rel_lower_v2 = rel_path.lower()
+            is_next_auth_route = bool(
+                re.search(
+                    r"(?:^|/)(?:app|pages)/api/(?:auth/)?(?:login|signin|forgot-password|reset-password)(?:/route)?\.(?:ts|js|mts|mjs)$",
+                    rel_lower_v2,
+                )
+            )
+            m_exp_auth = re.search(
+                r"(?:app|router)\.post\s*\(\s*['\"][^'\"]*(?:login|signin|forgot-password|reset-password)[^'\"]*['\"]",
+                stripped_v2,
+                re.IGNORECASE,
+            )
+            if is_next_auth_route or m_exp_auth:
+                has_rate_limit = bool(
+                    re.search(
+                        r"rateLimit|Throttler|Ratelimit|limiter|checkRateLimit|\bthrottle\b|slowDown|upstash|\bconsume\s*\(",
+                        stripped_v2,
+                        re.IGNORECASE,
+                    )
+                )
+                is_thin_proxy = (
+                    is_next_auth_route
+                    and bool(re.search(r"\bfetch\s*\(", stripped_v2))
+                    and not bool(
+                        re.search(
+                            r"\bprisma\.|\bdb\.|\bmongoose\b|createClient|pool\.query|jwt\.sign|\bSignJWT\b",
+                            stripped_v2,
+                        )
+                    )
+                )
+                if not has_rate_limit and not is_thin_proxy:
+                    if m_exp_auth:
+                        line_no = stripped_v2[: m_exp_auth.start()].count("\n") + 1
+                        raw_ln = lines[line_no - 1] if 0 <= line_no - 1 < len(lines) else None
+                    else:
+                        line_no = 1
+                        raw_ln = None
+                    findings.append(_make_finding(STRUCTURAL_RULES["AUTH-005"], rel_path, line_no, raw_ln, lang))
+
+    # SUPA-001: Supabase / PostgreSQL RLS disabled or overly permissive write policy
+    if _is_sql(path):
+        stripped_sql = re.sub(r"--[^\n]*", "", content)
+        m_disable = re.search(r"\bDISABLE\s+ROW\s+LEVEL\s+SECURITY\b", stripped_sql, re.IGNORECASE)
+        if m_disable:
+            line_no = stripped_sql[: m_disable.start()].count("\n") + 1
+            raw_ln = lines[line_no - 1] if 0 <= line_no - 1 < len(lines) else None
+            findings.append(_make_finding(STRUCTURAL_RULES["SUPA-001"], rel_path, line_no, raw_ln, lang))
+        else:
+            for m_pol in re.finditer(
+                r"\bCREATE\s+POLICY\b[\s\S]{0,400}?(?:;|$)",
+                stripped_sql,
+                re.IGNORECASE,
+            ):
+                pol_txt = m_pol.group(0)
+                if (
+                    re.search(r"\bFOR\s+(?:INSERT|UPDATE|DELETE|ALL)\b", pol_txt, re.IGNORECASE)
+                    and re.search(r"(?:USING|WITH\s+CHECK)\s*\(\s*true\s*\)", pol_txt, re.IGNORECASE)
+                    and not re.search(r"\bauth\.(?:uid|role)\s*\(", pol_txt, re.IGNORECASE)
+                ):
+                    line_no = stripped_sql[: m_pol.start()].count("\n") + 1
+                    raw_ln = lines[line_no - 1] if 0 <= line_no - 1 < len(lines) else None
+                    findings.append(_make_finding(STRUCTURAL_RULES["SUPA-001"], rel_path, line_no, raw_ln, lang))
+                    break
+
+    # NEXT-001 & NEXT-002: Next.js 'use server' actions & 'use client' sensitive SDKs
+    if _is_js(path) and not is_test_file(path):
+        stripped_next = re.sub(
+            r"/\*[\s\S]*?\*/",
+            lambda m: "\n" * m.group(0).count("\n"),
+            content,
+        )
+        stripped_next = re.sub(r"(?<!:)//[^\n]*", "", stripped_next)
+        leading = stripped_next.lstrip()
+
+        if re.match(r"^['\"]use server['\"]\s*;?", leading):
+            m_db_write = re.search(
+                r"(?:\bprisma\.\w+\.(?:create|update|delete|upsert|createMany|updateMany|deleteMany)\s*\(|\bdb\.(?:insert|update|delete)\s*\(|\.from\s*\([^)]+\)\.(?:insert|update|delete|upsert)\s*\()",
+                stripped_next,
+            )
+            if m_db_write:
+                has_sa_auth = bool(
+                    re.search(
+                        r"getServerSession|\bauth\s*\(|currentUser|\bgetUser\b|\bgetAdmin\w*\b|requireAuth|\bsession\b|\bcookies\s*\(",
+                        stripped_next,
+                    )
+                )
+                is_public_auth_sa = bool(
+                    re.search(
+                        r"signup|register|login|signin|password[-_]?reset|reset[-_]?password|forgot[-_]?password|verify[-_]?email",
+                        rel_path + " " + stripped_next,
+                        re.IGNORECASE,
+                    )
+                )
+                has_sa_ratelimit = bool(
+                    re.search(
+                        r"rateLimit|checkRateLimit|Ratelimit|\bthrottle\b|limiter",
+                        stripped_next,
+                        re.IGNORECASE,
+                    )
+                )
+                if not has_sa_auth and not (is_public_auth_sa and has_sa_ratelimit):
+                    line_no = stripped_next[: m_db_write.start()].count("\n") + 1
+                    raw_ln = lines[line_no - 1] if 0 <= line_no - 1 < len(lines) else None
+                    findings.append(_make_finding(STRUCTURAL_RULES["NEXT-001"], rel_path, line_no, raw_ln, lang))
+
+        if re.match(r"^['\"]use client['\"]\s*;?", leading):
+            m_client_sdk = re.search(
+                r"(?:\bnew\s+(?:OpenAI|Anthropic|Stripe)\s*\(|\bdangerouslyAllowBrowser\s*:\s*true\b)",
+                stripped_next,
+            )
+            if m_client_sdk:
+                line_no = stripped_next[: m_client_sdk.start()].count("\n") + 1
+                raw_ln = lines[line_no - 1] if 0 <= line_no - 1 < len(lines) else None
+                findings.append(_make_finding(STRUCTURAL_RULES["NEXT-002"], rel_path, line_no, raw_ln, lang))
+
+    # PAY-001: Stripe payment/subscription events handled without constructEvent
+    if (_is_js(path) or _is_php(path)) and path.suffix.lower() not in {".jsx", ".tsx"} and not is_test_file(path):
+        stripped_pay = re.sub(
+            r"/\*[\s\S]*?\*/",
+            lambda m: "\n" * m.group(0).count("\n"),
+            content,
+        )
+        stripped_pay = re.sub(r"(?<!:)//[^\n]*", "", stripped_pay)
+        m_stripe_evt = re.search(
+            r"(?:checkout\.session\.completed|invoice\.paid|payment_intent\.succeeded|customer\.subscription\.(?:created|updated|deleted))",
+            stripped_pay,
+        )
+        if m_stripe_evt and not re.search(r"constructEvent", stripped_pay):
+            line_no = stripped_pay[: m_stripe_evt.start()].count("\n") + 1
+            raw_ln = lines[line_no - 1] if 0 <= line_no - 1 < len(lines) else None
+            findings.append(_make_finding(STRUCTURAL_RULES["PAY-001"], rel_path, line_no, raw_ln, lang))
+
+    # CI-001: GitHub Actions pull_request_target + PR head checkout OR untrusted expression in run:
+    if is_github_workflow(path):
+        has_prt = bool(re.search(r"\bpull_request_target\b", content))
+        m_pr_head = re.search(r"github\.event\.pull_request\.head", content)
+        if has_prt and m_pr_head:
+            line_no = content[: m_pr_head.start()].count("\n") + 1
+            raw_ln = lines[line_no - 1] if 0 <= line_no - 1 < len(lines) else None
+            findings.append(_make_finding(STRUCTURAL_RULES["CI-001"], rel_path, line_no, raw_ln, lang))
+        else:
+            m_expr = re.search(
+                r"\$\{\{\s*github\.event\.(?:issue|pull_request|comment|discussion|review)\.(?:title|body)\s*\}\}",
+                content,
+            )
+            if m_expr and re.search(r"^\s*-?\s*run\s*:", content[: m_expr.start() + 1], re.MULTILINE):
+                line_no = content[: m_expr.start()].count("\n") + 1
+                raw_ln = lines[line_no - 1] if 0 <= line_no - 1 < len(lines) else None
+                findings.append(_make_finding(STRUCTURAL_RULES["CI-001"], rel_path, line_no, raw_ln, lang))
+
+    # SUPPLY-001: Suspicious package.json preinstall / install / postinstall scripts
+    if path.name.lower() == "package.json":
+        try:
+            pkg_data = json.loads(content)
+        except json.JSONDecodeError:
+            pkg_data = None
+        if isinstance(pkg_data, dict) and isinstance(pkg_data.get("scripts"), dict):
+            scripts = pkg_data["scripts"]
+            for hook_name in ("preinstall", "install", "postinstall"):
+                cmd_val = scripts.get(hook_name)
+                if isinstance(cmd_val, str) and re.search(
+                    r"(?:\bcurl\s+|\bwget\s+|\bpowershell\b|\bbash\s+-c\b|\bsh\s+-c\b|\bnc\s+|\beval\s+)",
+                    cmd_val,
+                    re.IGNORECASE,
+                ):
+                    m_hook_ln = re.search(rf'"{hook_name}"\s*:', content)
+                    line_no = content[: m_hook_ln.start()].count("\n") + 1 if m_hook_ln else 1
+                    raw_ln = lines[line_no - 1] if 0 <= line_no - 1 < len(lines) else None
+                    findings.append(_make_finding(STRUCTURAL_RULES["SUPPLY-001"], rel_path, line_no, raw_ln, lang))
+                    break
 
     return findings
 
